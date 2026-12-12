@@ -76,6 +76,37 @@ class HttpTests(unittest.TestCase):
         self.assertEqual(len(state["tickets"]), 1)
         self.assertTrue(state["goals"][0]["active"])
 
+    def test_pre_registered_penalty_ids_are_consistent_over_http(self):
+        status, a = self.req("POST", "/penalties",
+                             {"team": "HOME", "player": "A", "game_second": 90})
+        self.assertEqual(status, 201)
+        status, b = self.req("POST", "/penalties", {"team": "HOME", "player": "B"})
+        self.assertEqual(status, 201)
+        self.assertEqual((a["id"], b["id"]), (1, 2))
+
+        status, tickets = self.req("GET", "/tickets")
+        self.assertEqual(status, 200)
+        self.assertEqual([t["id"] for t in tickets["tickets"]], [1, 2])
+        self.assertEqual([t["player"] for t in tickets["tickets"]], ["A", "B"])
+
+        self.req("POST", "/clock/tick", {"seconds": 30})
+        status, g = self.req("POST", "/goals", {"team": "AWAY"})
+        self.assertEqual(g["terminated_ticket_id"], b["id"])
+
+        status, released = self.req("POST", f"/tickets/{b['id']}/release", {})
+        self.assertEqual(status, 200)
+        self.assertEqual(released["player"], "B")
+
+        status, err = self.req("POST", f"/tickets/{a['id']}/release", {})
+        self.assertEqual(status, 409)
+        self.assertEqual(err["error"]["code"], "NOT_COMPLETE")
+
+        status, batch = self.req("POST", "/releases/batch",
+                                 [{"ticket_id": b["id"]}, {"ticket_id": a["id"]}])
+        self.assertFalse(batch["results"][0]["ok"])
+        self.assertEqual(batch["results"][0]["error"]["code"], "ALREADY_RELEASED")
+        self.assertEqual(batch["results"][1]["error"]["code"], "NOT_COMPLETE")
+
     def test_batch_endpoints_and_404(self):
         status, t1 = self.req("POST", "/penalties", {"team": "AWAY", "player": "B1"})
         self.assertEqual(status, 201)

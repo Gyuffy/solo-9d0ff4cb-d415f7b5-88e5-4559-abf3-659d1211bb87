@@ -72,6 +72,9 @@ python3 -I -m unittest discover -s tests -t .
 
 说明：
 
+* 每张罚单的单号在**登记时即固定**，`/penalties` 返回的 `id` 就是此后查询、
+  放行、进球赦免与撤销审计使用的唯一编号；预录未来时刻的罚单不会改变已有
+  罚单的编号。
 * 登记类接口不传 `game_second` 时默认取当前比赛钟；允许登记**未来时刻**的事件，
   比赛钟走到该秒时自动生效（此时罚单先以 `PENDING` 展示，`timing_start_at` 为空）。
 * 放行接口不允许指定未来时刻，只能在当前比赛钟确认。
@@ -79,6 +82,10 @@ python3 -I -m unittest discover -s tests -t .
   `INVALID_TEAM`、`BACKDATED_EVENT`、`NOT_COMPLETE`、`ALREADY_RELEASED`、
   `TICKET_NOT_FOUND`、`GOAL_NOT_FOUND`、`GOAL_ALREADY_UNDONE`、
   `UNDO_BLOCKED_BY_RELEASE`。
+* 升级旧版数据库时，旧版已确认的放行仍归旧版当时实际放行的那张罚单；迁移在
+  单事务内完成，升级中断后重启会自动续做，多次重启不会丢失或串号。
+* `/admin/undo-log` 只追加不覆盖：同一进球历次撤销裁定（接受/拒绝）全部保留，
+  冲突单号使用当时那张罚单的登记号。
 
 ### 罚单对象字段
 
@@ -140,6 +147,7 @@ curl -s -X POST localhost:8080/goals/4/undo
 ## 设计要点
 
 * **事件溯源**：`events` 表（登记/进球，含 `active` 标记）是唯一事实来源；
+  罚单单号在登记时分配并写入 `events.ticket_id`，不随重放窗口变化。
   每次查询由确定性引擎 `app/engine.py` 从头重放得到罚单计时，撤销进球只是
   把该进球标记为失效后重放，天然得到更新后的两队罚时。
 * 放行是罚时员的**人工确认动作**，与计时计算分离，单独存 `releases` 表，

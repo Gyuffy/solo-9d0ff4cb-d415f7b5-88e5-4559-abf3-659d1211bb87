@@ -4,6 +4,7 @@ import json
 import sqlite3
 from typing import List, Optional
 
+# 罚单单号在登记时分配并写入事件行，之后不再随重放窗口或时钟变化。
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta (
     key   TEXT PRIMARY KEY,
@@ -15,7 +16,8 @@ CREATE TABLE IF NOT EXISTS events (
     game_second  INTEGER NOT NULL,
     team         TEXT NOT NULL,
     player       TEXT,
-    active       INTEGER NOT NULL DEFAULT 1
+    active       INTEGER NOT NULL DEFAULT 1,
+    ticket_id    INTEGER
 );
 CREATE TABLE IF NOT EXISTS releases (
     ticket_id    INTEGER PRIMARY KEY,
@@ -39,7 +41,112 @@ class Store:
         self.conn.execute("PRAGMA journal_mode=WAL")
         self.conn.execute("PRAGMA foreign_keys=ON")
         self.conn.executescript(SCHEMA)
+        self._migrate_legacy_ticket_ids()
         self.conn.commit()
+
+    def _migrate_legacy_ticket_ids(self) -> None:
+        """为旧版数据库补写罚单单号（单事务，可中断重启）。
+
+        旧版按重放顺序临时编号：只有已进入比赛钟窗口的事件占用编号，顺序为
+        ``(game_second, seq)``。先把这些事件的单号按旧版实际编号回填，保证
+        旧库里的放行记录仍然指向旧版实际放行的那张罚单；尚未到时刻的预录
+        罚单随后按登记顺序续编。整个过程在一个事务内完成，中途崩溃会整体
+        回滚，下次启动重新迁移。
+        """
+        cols = {r["name"] for r in self.conn.execute("PRAGMA table_info(events)")}
+        if "ticket_id" not in cols:
+            self.conn.execute("ALTER TABLE events ADD COLUMN ticket_id INTEGER")
+        # 已分配的单号必须唯一（部分索引允许未迁移的 NULL）。
+        self.conn.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS uniq_ticket_id "
+            "ON events(ticket_id) WHERE ticket_id IS NOT NULL"
+        )
+
+        pending = self.conn.execute(
+            "SELECT COUNT(*) AS n FROM events WHERE type='ASSESS' AND ticket_id IS NULL"
+        ).fetchone()["n"]
+        if not pending:
+            self._ensure_ticket_counter()
+            return
+
+        clock = self.get_clock()
+        rows = self.conn.execute(
+            "SELECT seq, game_second, ticket_id FROM events WHERE type='ASSESS'"
+        ).fetchall()
+        past = sorted(
+            (r for r in rows if r["game_second"] <= clock),
+            key=lambda r: (r["game_second"], r["seq"]),
+        )
+        future = sorted(
+            (r for r in rows if r["game_second"] > clock),
+            key=lambda r: r["seq"],
+        )
+        # 旧版重放编号：已到时刻的事件按 (game_second, seq) 排第 i 位即单号 i；
+        # 这些编号正是旧库 releases 表里存的实际放行单号，必须原样保留。
+        # 若遇中断留下的半迁移状态（部分行已有单号），回填时跳过已占用号，
+        # 保证单号唯一且可重复启动。
+        used = {r["ticket_id"] for r in rows if r["ticket_id"] is not None}
+        spill = max(used) + 1 if used else 1
+        for i, r in enumerate(past):
+            if r["ticket_id"] is not None:
+                continue
+            candidate = i + 1
+            if candidate in used:
+                while spill in used:
+                    spill += 1
+                candidate = spill
+                spill += 1
+            used.add(candidate)
+            self.conn.execute(
+                "UPDATE events SET ticket_id=? WHERE seq=?", (candidate, r["seq"])
+            )
+        next_id = max(used) + 1 if used else 1
+        for r in future:
+            if r["ticket_id"] is None:
+                while next_id in used:
+                    next_id += 1
+                self.conn.execute(
+                    "UPDATE events SET ticket_id=? WHERE seq=?", (next_id, r["seq"])
+                )
+                used.add(next_id)
+                next_id += 1
+        self._ensure_ticket_counter()
+        self.conn.commit()
+
+    def _max_ticket_id(self) -> int:
+        row = self.conn.execute(
+            "SELECT COALESCE(MAX(ticket_id), 0) AS m FROM events WHERE type='ASSESS' "
+            "AND ticket_id IS NOT NULL"
+        ).fetchone()
+        return int(row["m"])
+
+    def _ensure_ticket_counter(self) -> None:
+        """把单调单号计数器抬到不低于库中已用过的最大单号。"""
+        needed = self._max_ticket_id() + 1
+        row = self.conn.execute(
+            "SELECT value FROM meta WHERE key='ticket_next'"
+        ).fetchone()
+        current = int(row["value"]) if row else 1
+        if current < needed:
+            self.conn.execute(
+                "INSERT INTO meta(key, value) VALUES('ticket_next', ?) "
+                "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                (str(needed),),
+            )
+
+    def next_ticket_id(self) -> int:
+        """在调用方的事务内分配下一个单号（只增不减，重启后延续）。"""
+        row = self.conn.execute(
+            "SELECT value FROM meta WHERE key='ticket_next'"
+        ).fetchone()
+        tid = int(row["value"]) if row else 1
+        self.conn.execute(
+            "INSERT INTO meta(key, value) VALUES('ticket_next', ?) "
+            "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            (str(tid + 1),),
+        )
+        return tid
+
 
     # ---- 比赛钟 -------------------------------------------------------
     def get_clock(self) -> int:
@@ -57,10 +164,11 @@ class Store:
 
     # ---- 事件流 -------------------------------------------------------
     def add_event(self, kind: str, game_second: int, team: str,
-                  player: Optional[str]) -> dict:
+                  player: Optional[str], ticket_id: Optional[int] = None) -> dict:
         cur = self.conn.execute(
-            "INSERT INTO events(type, game_second, team, player) VALUES(?, ?, ?, ?)",
-            (kind, game_second, team, player),
+            "INSERT INTO events(type, game_second, team, player, ticket_id) "
+            "VALUES(?, ?, ?, ?, ?)",
+            (kind, game_second, team, player, ticket_id),
         )
         return {
             "seq": cur.lastrowid,
@@ -69,11 +177,13 @@ class Store:
             "team": team,
             "player": player,
             "active": True,
+            "ticket_id": ticket_id,
         }
 
     def list_events(self) -> List[dict]:
         rows = self.conn.execute(
-            "SELECT seq, type, game_second, team, player, active FROM events ORDER BY seq"
+            "SELECT seq, type, game_second, team, player, active, ticket_id "
+            "FROM events ORDER BY seq"
         ).fetchall()
         return [
             {
@@ -83,6 +193,7 @@ class Store:
                 "team": r["team"],
                 "player": r["player"],
                 "active": bool(r["active"]),
+                "ticket_id": r["ticket_id"],
             }
             for r in rows
         ]
@@ -102,7 +213,7 @@ class Store:
 
     def list_releases(self) -> dict:
         rows = self.conn.execute(
-            "SELECT ticket_id, released_at FROM releases"
+            "SELECT ticket_id, released_at FROM releases ORDER BY ticket_id"
         ).fetchall()
         return {r["ticket_id"]: r["released_at"] for r in rows}
 

@@ -44,39 +44,40 @@ class PenaltyService:
     def _reconcile(self) -> None:
         """以事件流重放当前全部罚单与进球效果（不修改数据库）。"""
         clock = self.store.get_clock()
-        tickets, effects = simulate(self.store.list_events(), upto=clock)
+        events = self.store.list_events()
+        tickets, effects = simulate(events, upto=clock)
         self._clock = clock
         self._tickets = tickets
         self._effects = effects
+        # 未来时刻预录的罚单尚未进入重放窗口，但查询时应可见（PENDING）。
+        self._pending_assesses = [
+            e for e in events
+            if e["type"] == "ASSESS" and e["game_second"] > clock
+        ]
 
     def _commit_reconcile(self) -> None:
         self.store.commit()
         self._reconcile()
 
-    def _ticket(self, ticket_id: int) -> Ticket:
-        tk = self._tickets.get(int(ticket_id))
-        if tk is None:
-            raise ApiError(404, "TICKET_NOT_FOUND", f"罚单 {ticket_id} 不存在",
-                           {"ticket_id": ticket_id})
-        return tk
-
     def _future_ticket_view(self, ticket_id: int):
-        """未来时刻才生效的罚单：从事件流构造 PENDING 视图。"""
-        assesses = [e for e in self.store.list_events() if e["type"] == "ASSESS"]
-        if not 1 <= ticket_id <= len(assesses):
-            return None
-        e = assesses[ticket_id - 1]
-        return {
-            "id": ticket_id,
-            "team": e["team"],
-            "player": e["player"],
-            "status": "PENDING",
-            "assessed_at": e["game_second"],
-            "timing_start_at": None,
-            "serve_end_at": None,
-            "end_reason": None,
-            "released_at": None,
-        }
+        """未来时刻才生效的罚单：按其登记时分配的单号构造 PENDING 视图。"""
+        for e in self._pending_assesses:
+            if e.get("ticket_id") != ticket_id:
+                continue
+            if e["game_second"] > self._clock:
+                return {
+                    "id": ticket_id,
+                    "team": e["team"],
+                    "player": e["player"],
+                    "status": "PENDING",
+                    "assessed_at": e["game_second"],
+                    "timing_start_at": None,
+                    "serve_end_at": None,
+                    "end_reason": None,
+                    "released_at": None,
+                }
+            return None  # 已进入重放窗口，由引擎结果负责。
+        return None
 
     def _goal_seq(self, goal_id: int) -> int:
         goal_id = int(goal_id)
@@ -147,16 +148,15 @@ class PenaltyService:
         }
 
     def list_tickets(self) -> List[dict]:
-        views = [self._ticket_view(t) for t in self._tickets.values()]
-        # 补上尚未到登记时刻的未来罚单。
-        existing = {v["id"] for v in views}
-        assesses = [e for e in self.store.list_events() if e["type"] == "ASSESS"]
-        for idx in range(1, len(assesses) + 1):
-            if idx not in existing:
-                view = self._future_ticket_view(idx)
+        views = {t.id: self._ticket_view(t) for t in self._tickets.values()}
+        # 补上尚未到登记时刻的未来罚单（单号即登记时返回的那一号）。
+        for e in self._pending_assesses:
+            tid = e.get("ticket_id")
+            if tid is not None and tid not in views:
+                view = self._future_ticket_view(tid)
                 if view:
-                    views.append(view)
-        return sorted(views, key=lambda v: v["id"])
+                    views[tid] = view
+        return sorted(views.values(), key=lambda v: v["id"])
 
     def get_ticket(self, ticket_id: int) -> dict:
         ticket_id = int(ticket_id)
@@ -186,12 +186,15 @@ class PenaltyService:
             if not isinstance(player, str) or not player.strip():
                 raise ApiError(400, "INVALID_PLAYER", "player 不能为空")
             when = self._normalize_when(game_second, allow_future=True)
-            self.store.add_event("ASSESS", when, team, player.strip())
+            # 单号在登记时即固定并随事件持久化，查询/放行/赦免都用这一号。
+            new_id = self.store.next_ticket_id()
+            self.store.add_event("ASSESS", when, team, player.strip(), new_id)
             self._commit_reconcile()
-            # 罚单编号按 ASSESS 登记顺序分配，未来时刻的罚单也能立即返回。
-            new_id = sum(1 for e in self.store.list_events() if e["type"] == "ASSESS")
             if new_id in self._tickets:
                 return self._ticket_view(self._tickets[new_id])
+            view = self._future_ticket_view(new_id)
+            if view is not None:
+                return view
             return {
                 "id": new_id,
                 "team": team,
@@ -211,12 +214,13 @@ class PenaltyService:
             when = self._normalize_when(game_second, allow_future=True)
             event = self.store.add_event("GOAL", when, team, None)
             self._commit_reconcile()
-            effect = self._effects[event["seq"]]
+            effect = self._effects.get(event["seq"])
             return {
                 "id": event["seq"],
                 "team": team,
                 "game_second": when,
-                "terminated_ticket_id": effect.terminated_ticket_id,
+                # 未来时刻的进球尚未生效，赦免结果待比赛钟走到该秒后结算。
+                "terminated_ticket_id": effect.terminated_ticket_id if effect else None,
             }
 
     # ---- 放行 ---------------------------------------------------------
@@ -224,7 +228,18 @@ class PenaltyService:
                 game_second: Optional[int] = None) -> dict:
         with self.lock:
             ticket_id = int(ticket_id)
-            tk = self._ticket(ticket_id)
+            tk = self._tickets.get(ticket_id)
+            if tk is None:
+                # 未到登记时刻的预录罚单：单号有效但尚未开始计时。
+                if self._future_ticket_view(ticket_id) is None:
+                    raise ApiError(404, "TICKET_NOT_FOUND",
+                                   f"罚单 {ticket_id} 不存在",
+                                   {"ticket_id": ticket_id})
+                raise ApiError(409, "NOT_COMPLETE",
+                               "队员尚未罚完，不能放行",
+                               {"ticket_id": ticket_id,
+                                "serve_end_at": None,
+                                "current_second": self._clock})
             when = self._normalize_when(game_second, allow_future=False)
             if self.store.get_release(ticket_id) is not None:
                 raise ApiError(409, "ALREADY_RELEASED",

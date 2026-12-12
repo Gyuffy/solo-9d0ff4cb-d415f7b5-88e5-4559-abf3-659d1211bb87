@@ -1,4 +1,5 @@
 import os
+import sqlite3
 import tempfile
 import unittest
 
@@ -221,6 +222,205 @@ class ServiceTests(unittest.TestCase):
         self.assertEqual([e["conflict_ids"] for e in log],
                          [[t1["id"]], [t1["id"]]])
         self.assertEqual([e["goal_seq"] for e in log], [g["id"], g["id"]])
+
+    # ---- 罚单串号回归 -------------------------------------------------
+    def test_pre_registered_future_penalty_keeps_registration_id(self):
+        # 第 0 秒先预录 90 秒的小罚（单号 1），再登记当下的小罚（单号 2）。
+        a = self.svc.assess("HOME", "A", game_second=90)
+        b = self.svc.assess("HOME", "B")
+        self.assertEqual((a["id"], b["id"]), (1, 2))
+        self.assertEqual(a["status"], PENDING)
+        self.assertEqual(b["status"], SERVING)
+
+        # 两人都在册，且不重复、不串号。
+        tickets = {t["id"]: t for t in self.svc.list_tickets()}
+        self.assertEqual(tickets[1]["player"], "A")
+        self.assertEqual(tickets[2]["player"], "B")
+        self.assertEqual(len(tickets), 2)
+
+        # 第 30 秒 AWAY 进球：当时只有 B 在计时，被赦免的必须是 B（单号 2）。
+        self.svc.tick(30)
+        g = self.svc.record_goal("AWAY")
+        self.assertEqual(g["terminated_ticket_id"], 2)
+
+        # 按 2 号放行 B 成功；按 1 号不能放行尚未开始计时的 A。
+        self.assertEqual(self.svc.release(2)["released_at"], 30)
+        with self.assertRaises(ApiError) as ctx:
+            self.svc.release(1)
+        self.assertEqual(ctx.exception.code, "NOT_COMPLETE")
+        self.assertEqual(self.svc.get_ticket(1)["status"], PENDING)
+
+        # 到第 90 秒，预录的 A 才按单号 1 开始计时。
+        self.svc.tick(60)
+        view = self.svc.get_ticket(1)
+        self.assertEqual(view["player"], "A")
+        self.assertEqual((view["status"], view["timing_start_at"], view["serve_end_at"]),
+                         (SERVING, 90, 210))
+
+    def test_undo_rules_on_same_goal_preserve_history_and_ids(self):
+        # 一个进球先因已确认放行被拒；随后撤销另一个进球、冲突单号用登记号。
+        a = self.svc.assess("HOME", "A")
+        b = self.svc.assess("HOME", "B", game_second=50)
+        self.svc.tick(30)
+        g = self.svc.record_goal("AWAY")     # 赦免 A，B 提前递补
+        self.svc.release(a["id"])            # 30 秒放行 A
+        with self.assertRaises(ApiError) as ctx:
+            self.svc.undo_goal(g["id"])
+        self.assertEqual(ctx.exception.code, "UNDO_BLOCKED_BY_RELEASE")
+        self.assertEqual([c["ticket_id"] for c in ctx.exception.details["conflicts"]],
+                         [a["id"]])
+
+        # 即便之后冲突消除、同一球撤销成功，历次裁定仍全部保留。
+        # 构造一个新的干净罚单与进球，确认成功与失败的审计并存。
+        self.svc.tick(80)                    # 110
+        g2 = self.svc.record_goal("AWAY")
+        self.assertTrue(self.svc.undo_goal(g2["id"])["accepted"])
+        log = self.svc.list_undo_log()
+        self.assertEqual([(e["goal_seq"], e["accepted"]) for e in log],
+                         [(g["id"], False), (g2["id"], True)])
+        self.assertEqual(log[0]["conflict_ids"], [a["id"]])
+
+    def test_restart_keeps_ids_audit_and_pre_registered_penalties(self):
+        a = self.svc.assess("HOME", "A")
+        b = self.svc.assess("HOME", "B", game_second=90)
+        self.svc.tick(30)
+        g = self.svc.record_goal("AWAY")
+        self.svc.release(a["id"])
+        with self.assertRaises(ApiError):
+            self.svc.undo_goal(g["id"])
+        self.svc.store.commit()
+
+        self.svc.store.close()
+        store2 = Store(self.path)
+        svc2 = PenaltyService(store2)
+        try:
+            # 重启后单号、被赦免的罚单、放行时刻、审计记录都不变。
+            self.assertEqual(svc2.get_ticket(a["id"])["player"], "A")
+            self.assertEqual(svc2.get_ticket(a["id"])["released_at"], 30)
+            self.assertEqual(svc2.get_ticket(b["id"])["player"], "B")
+            self.assertEqual(svc2.get_ticket(b["id"])["status"], PENDING)
+            self.assertEqual(svc2.list_undo_log()[0]["conflict_ids"], [a["id"]])
+            # 重启后新增罚单继续单调编号，不撞号。
+            c = svc2.assess("AWAY", "C")
+            self.assertEqual(c["id"], 3)
+        finally:
+            store2.close()
+
+
+class LegacyUpgradeTests(unittest.TestCase):
+    """旧库没有 ticket_id 列：升级时按旧版实际编号回填，可反复重启。"""
+
+    def _make_legacy_db(self):
+        tmp = tempfile.NamedTemporaryFile(suffix=".db", delete=False)
+        tmp.close()
+        conn = sqlite3.connect(tmp.name)
+        conn.executescript(
+            """
+            CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+            CREATE TABLE events (
+                seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                type TEXT NOT NULL CHECK (type IN ('ASSESS', 'GOAL')),
+                game_second INTEGER NOT NULL, team TEXT NOT NULL,
+                player TEXT, active INTEGER NOT NULL DEFAULT 1);
+            CREATE TABLE releases (ticket_id INTEGER PRIMARY KEY,
+                                   released_at INTEGER NOT NULL);
+            CREATE TABLE undo_log (id INTEGER PRIMARY KEY AUTOINCREMENT,
+                goal_seq INTEGER NOT NULL, accepted INTEGER NOT NULL,
+                conflict_ids TEXT NOT NULL, request_order INTEGER NOT NULL);
+            """
+        )
+        conn.execute("INSERT INTO meta VALUES('clock', '30')")
+        # 预录 90 秒罚单先登记，随后登记当下罚单；旧版重放只给后者编号 1。
+        conn.execute("INSERT INTO events(type,game_second,team,player) "
+                     "VALUES('ASSESS',90,'HOME','A')")
+        conn.execute("INSERT INTO events(type,game_second,team,player) "
+                     "VALUES('ASSESS',0,'HOME','B')")
+        conn.execute("INSERT INTO events(type,game_second,team,player,active) "
+                     "VALUES('GOAL',30,'AWAY',NULL,1)")
+        # 旧版在第 30 秒实际放行的第 1 号罚单就是 B。
+        conn.execute("INSERT INTO releases VALUES(1, 30)")
+        conn.commit()
+        conn.close()
+        return tmp.name
+
+    def test_legacy_release_stays_with_old_ticket_and_restarts_are_stable(self):
+        path = self._make_legacy_db()
+        try:
+            for _ in range(3):  # 模拟升级中断后多次重启
+                store = Store(path)
+                svc = PenaltyService(store)
+                try:
+                    self.assertEqual(svc.get_ticket(1)["player"], "B")
+                    self.assertEqual(svc.get_ticket(1)["released_at"], 30)
+                    self.assertEqual(svc.get_ticket(2)["player"], "A")
+                    self.assertEqual(svc.get_ticket(2)["status"], PENDING)
+                    goal = svc.state()["goals"][0]
+                    self.assertEqual(goal["terminated_ticket_id"], 1)
+                finally:
+                    store.close()
+
+            # 撤销会使旧版已确认放行的第 1 号（B）冲突：拒绝并记录登记号。
+            store = Store(path)
+            svc = PenaltyService(store)
+            try:
+                svc.tick(60)  # 到 90，让预录罚单进入计时
+                with self.assertRaises(ApiError) as ctx:
+                    svc.undo_goal(3)
+                err = ctx.exception
+                self.assertEqual(err.code, "UNDO_BLOCKED_BY_RELEASE")
+                self.assertEqual([c["ticket_id"] for c in err.details["conflicts"]], [1])
+                self.assertEqual(svc.list_undo_log()[0]["conflict_ids"], [1])
+            finally:
+                store.close()
+        finally:
+            os.unlink(path)
+
+    def test_half_migrated_rows_resume_without_duplicate_ids(self):
+        """中断留下的部分已分配单号：重启后续做且绝不重复。"""
+        tmp = tempfile.NamedTemporaryFile(suffix=".db", delete=False)
+        tmp.close()
+        conn = sqlite3.connect(tmp.name)
+        conn.executescript(
+            """
+            CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+            CREATE TABLE events (
+                seq INTEGER PRIMARY KEY AUTOINCREMENT, type TEXT NOT NULL,
+                game_second INTEGER NOT NULL, team TEXT NOT NULL, player TEXT,
+                active INTEGER NOT NULL DEFAULT 1, ticket_id INTEGER);
+            CREATE TABLE releases (ticket_id INTEGER PRIMARY KEY,
+                                   released_at INTEGER NOT NULL);
+            CREATE TABLE undo_log (id INTEGER PRIMARY KEY AUTOINCREMENT,
+                goal_seq INTEGER NOT NULL, accepted INTEGER NOT NULL,
+                conflict_ids TEXT NOT NULL, request_order INTEGER NOT NULL);
+            """
+        )
+        conn.execute("INSERT INTO meta VALUES('clock', '0')")
+        conn.execute("INSERT INTO events(type,game_second,team,player,ticket_id) "
+                     "VALUES('ASSESS',90,'HOME','A',NULL)")
+        conn.execute("INSERT INTO events(type,game_second,team,player,ticket_id) "
+                     "VALUES('ASSESS',0,'HOME','B',NULL)")
+        # 上一轮已写入的单号 2。
+        conn.execute("INSERT INTO events(type,game_second,team,player,ticket_id) "
+                     "VALUES('ASSESS',0,'HOME','C',2)")
+        conn.commit()
+        conn.close()
+        try:
+            for _ in range(3):
+                store = Store(tmp.name)
+                svc = PenaltyService(store)
+                try:
+                    tickets = svc.list_tickets()
+                    ids = [t["id"] for t in tickets]
+                    self.assertEqual(len(ids), len(set(ids)))  # 不串号
+                    self.assertEqual(sorted(ids), [1, 2, 3])
+                    self.assertEqual(
+                        sorted((t["id"], t["player"]) for t in tickets),
+                        [(1, "B"), (2, "C"), (3, "A")],
+                    )
+                finally:
+                    store.close()
+        finally:
+            os.unlink(tmp.name)
 
 
 if __name__ == "__main__":

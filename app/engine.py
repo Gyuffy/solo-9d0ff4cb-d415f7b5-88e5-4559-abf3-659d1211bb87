@@ -63,11 +63,15 @@ class GoalEffect:
 def simulate(events: List[dict], upto: int = 0) -> Tuple[Dict[int, Ticket], Dict[int, GoalEffect]]:
     """重放事件流。
 
-    :param events: 事件列表，每项含 seq/type/game_second/team/active，
-                   type 为 ``ASSESS``（带 player）或 ``GOAL``；
-                   active=False 的事件（已撤销的进球）视为不存在。
+    :param events: 事件列表，每项含 seq/type/game_second/team/active；
+                   type 为 ``ASSESS``（带 player 与登记时分配的 ticket_id）或
+                   ``GOAL``；active=False 的事件（已撤销的进球）视为不存在。
+                   未提供 ticket_id 时按重放顺序回退编号（仅供底层单元测试）。
     :param upto: 当前比赛钟时刻（秒），决定重放推进到哪一秒。
     :returns: (罚单字典 id->Ticket, 进球效果字典 goal_seq->GoalEffect)
+
+    ``ticket_id`` 是登记时即固定的单号，与重放窗口（``upto``）无关；未来时刻
+    的罚单在进入窗口前不会占用编号，也不会改变已有罚单的编号。
     """
     # 已撤销（active=False）或发生在当前比赛钟之后的事件都不产生效果。
     active_events = [
@@ -119,7 +123,8 @@ def simulate(events: List[dict], upto: int = 0) -> Tuple[Dict[int, Ticket], Dict
         for e in by_second.get(now, []):
             if e["type"] == "ASSESS":
                 assess_counter += 1
-                tid = assess_counter  # 罚单编号按受罚登记顺序分配，重放保持稳定
+                # 单号优先取登记时分配的 ticket_id；缺失时按重放顺序回退。
+                tid = e.get("ticket_id") or assess_counter
                 tk = Ticket(
                     id=tid,
                     team=e["team"],
